@@ -1,0 +1,2 @@
+
+HL7_ENCODING="iso2022_jp"
