@@ -5,12 +5,12 @@ import re
 import gc
 import sys
 import json
-from typing import Callable, Iterator, Any
+import hashlib
+from typing import Callable, Iterator
 from datetime import datetime
 import shutil
 import psutil
 import numpy as np
-from . import general_config as config
 
 
 class LogRedirector:
@@ -79,209 +79,94 @@ class LogRedirector:
                     self.writer.close()
 
 
-def define_max_workers() -> int:
-    """Determines the number of workers for multiprocessing.
-    Returns:
-        max_workers (int): Maximum number of workers to be involved in the multiprocessing.
+def hash_patient_id(patient_id: str, salt: str = "") -> str:
     """
-    max_workers = psutil.cpu_count(logical=config.LOGICAL_CPU) - config.CPU_MARGIN
-    return max_workers
-
-
-def all_values_to_int(dictionary: dict) -> dict:
-    """Converts all values in the dictionary to integers.
+    Hash a patient ID using SHA-256.
 
     Args:
-        dictionary (dict): Input dictionary whose values need to be converted.
+        patient_id (str): The patient identifier (string).
+        salt (str, optional): An additional salt string to make hashes more secure.
+                              Use a fixed, secret salt for consistency.
 
     Returns:
-        dict: Dictionary with all values converted to integers.
+        str: Hexadecimal SHA-256 hash.
     """
-    for key, val in dictionary.items():
-        if isinstance(val, dict):
-            dictionary[key] = all_values_to_int(val)
-        else:
-            dictionary[key] = int(val)
-    return dictionary
+    # Combine salt and ID
+    input_str = (salt + patient_id).encode("utf-8")
+    # Compute SHA-256
+    hashed = hashlib.sha256(input_str).hexdigest()
+    return hashed
 
 
-def _pythonize(data: Any) -> Any:
-    """Converts data into Python's built-in data types.
-    Args:
-        data : Data to be converted.
-    Returns:
-        data: Converted data.
+def _parse_tree(
+    current_level: int, target_level: int, abs_path: bool, current_path: str
+) -> Iterator[str]:
+    """Helper function for 'parse_tree'.
+
+    This function recursively yields all paths in the target level.
     """
-    if isinstance(data, dict):
-        return {key: _pythonize(value) for key, value in data.items()}
+    if current_level > target_level:
+        return
 
-    if isinstance(data, list):
-        return [_pythonize(item) for item in data]
-
-    if isinstance(data, np.integer):
-        return int(data)
-
-    if isinstance(data, np.floating):
-        return float(data)
-
-    if isinstance(data, np.ndarray):
-        return data.tolist()
-
-    return data
+    with os.scandir(current_path) as it:
+        for entry in it:
+            new_path = os.path.join(current_path, entry.name)
+            if current_level == target_level:
+                yield new_path if abs_path else entry.name
+            else:
+                yield from _parse_tree(
+                    current_level + 1, target_level, abs_path, new_path
+                )
 
 
-def tally_stats(stats_list: list[dict], pythonize: bool = True) -> dict:
-    """Tallies stats saved in separate dictionaries, and makes them into a single dictionary.
-    This function is supposed to take a list of dictionaries returned by 'parallel_map_partitions_ext'.
-    when necessary.
-    Args:
-        stats_list (list): List of dictionaries that store statistics.
-        pythonize (bool): If true, this function converts all dictionary values into Python's built-in data types.
-    Returns:
-        final_stats (dict): Aggregated dictionary.
-    """
+def parse_tree(
+    ssmixroot: str,
+    start_dir: str,
+    target_level: int,
+    abs_path: bool = False,
+) -> Iterator[str]:
+    """Yields paths existing in the given directory tree level in an SS-MIX2 storage.
 
-    def _tally_stats(d, final_d):
-        for key, val in d.items():
-            if isinstance(val, (int, float, np.number)):
-                final_d[key] = final_d.get(key, 0) + val
-
-            elif isinstance(val, list):
-                final_d[key] = final_d.get(key, []) + val
-
-            elif isinstance(val, dict):
-                if key not in final_d:
-                    final_d[key] = {}
-                final_d[key] = _tally_stats(val, final_d[key])
-
-        return final_d
-
-    final_stats = {}
-    for stats in stats_list:
-        final_stats = _tally_stats(stats, final_stats)
-
-    if pythonize:
-        final_stats = _pythonize(final_stats)
-
-    return final_stats
-
-
-def archive_file(existing_file: str):
-    """Archive an existing file to avoid overwriting.
+    The tree levels:
+    1: 1st to 3rd characters of patient IDs.
+    2: 4th to 6th characters of patient IDs.
+    3: Full patient IDs. (If you want to extract patient IDs, this is the level.)
+    4: Date folders or "-" folders. (Date folders store time-variable data, whereas "-" folders store static data.)
+    5: Data type folders.
+    6: Data files.
 
     Args:
-        existing_file (str): Path to the file to be archived.
-    """
-    now = datetime.now().strftime("%Y%m%d%H%M%S")
-    file_name = os.path.basename(existing_file)
-    dst_file = re.sub(r"(\.\w+)$", rf"_{now}\1", file_name)
-    dst_dir = os.path.dirname(existing_file)
-    archive_dir = os.path.join(dst_dir, "archive")
-    os.makedirs(archive_dir, exist_ok=True)
-    shutil.move(existing_file, os.path.join(archive_dir, dst_file))
+        ssmixroot (str): Root directory of the SS-MIX2 storage. Must be an absolute path.
+        start_dir (str): Directory to start parsing the directory tree from.
+            This path must be an absolute path.
+        target_level(int, from 1 to 6): Level of interest.
 
-
-def test_generator(generator: Iterator, test_chunks: int) -> Iterator:
-    """Truncates a generator for testing.
-        Generator iteration is terminated at the given number of iterations.
-    Args:
-        generator (Iterator[Any]): The generator to truncate.
-        test_chunks (int): The maximum number of chunks to yield.
-
+        abs_path (bool): If true, this function returns absolute paths. If false, it returns only the base names.
     Yields:
-        Any: Object yielded by the original generator.
+            str : Path in the target level.
     """
-    n_iter = 0
-    exhausted = False
-    while not exhausted:
-        try:
-            chunk = next(generator)
-            yield chunk
-            n_iter += 1
-            if n_iter == test_chunks:
-                exhausted = True
-        except StopIteration:
-            exhausted = True
+    if not 1 <= target_level <= 6:
+        raise ValueError("target_level must be an integer between 1 and 6.")
+    # Ensure paths are absolute
+    start_dir = os.path.abspath(start_dir)
+    # Determine the current level
+    start_level = start_dir.count("/") - ssmixroot.count("/")
+
+    return _parse_tree(start_level + 1, target_level, abs_path, start_dir)
 
 
-def write_history(key: str, file_path: str, value: Any = "now") -> None:
-    """Writes analytics to a JSON file to record process details.
+def patient_id_to_path(patient_id: str, ssmixroot: str) -> str:
+    """Converts a patient ID into the path to the patient's directory in an SS-MIX2 storage.
+
     Args:
-        key (str): Dictionary key.
-        file_path (str): Path to a JSON file for saving the data.
-        value (any): Value paired with the key.
-            If "now" is passed, the current time is recorded.
+        patient_id (str): Patient ID. Must be a string of 6 or more alphanumeric characters.
+        ssmixroot (str): Root directory of the SS-MIX2 storage. Must be an absolute path.
     """
-    if value == "now":
-        now = datetime.now()
-        value = now.strftime("%Y/%m/%d %H:%M:%S")
-    if os.path.exists(file_path):
-        with open(file_path, "r", encoding="utf-8") as f:
-            dct = json.load(f)
-            dct[key] = value
-    else:
-        dct = {key: value}
 
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump(dct, f, indent=2)
-
-
-def function_wrapper(
-    function: Callable,
-    section_description: str,
-    step_description: str,
-    file_path: str,
-    **kwargs,
-) -> None:
-    """Wrapper function for data processing steps.
-    This function performs:
-        - 1. Displays step descriptions for CLI.
-        - 2. Executes a custom function
-        - 3. Records step details in a JSON file.
-    Args:
-        function (Callable): Function to be executed.
-            This function is expected to return None, or any values that can be serialized as JSON data.
-        section_description (str): Short description of the current section.
-        step_description (str): Description of the current step in the section.
-            These descriptions are displayed on the terminal.
-        file_path (str): Path to a JSON file for saving the data.
-        kwargs: Additional arguments passed to the function.
-    """
-    # Print the current step description on the terminal
-    displayed_text = f"|| {section_description}: {step_description} ||"
-    text_length = len(displayed_text)
-    print("*" * (text_length))
-    print("||" + "*" * (text_length - 4) + "||")
-    print(displayed_text)
-    print("||" + "*" * (text_length - 4) + "||")
-    print("*" * (text_length))
-
-    # Record the time of initiation
-    log_key = f"{step_description} initiated"
-    start_dt = datetime.now()
-    start = start_dt.strftime("%Y/%m/%d %H:%M:%S")
-    write_history(log_key, file_path, value=start)
-
-    # Execute function
-    analytics = function(**kwargs)
-    gc.collect()
-
-    # Write the time of completion
-    log_key = f"{step_description} finished"
-    end_dt = datetime.now()
-    end = end_dt.strftime("%Y/%m/%d %H:%M:%S")
-    write_history(log_key, file_path, value=end)
-
-    # Record the step duration
-    log_key = f"{step_description} duration"
-    duration = (end_dt - start_dt).total_seconds()
-    duration_hr = int(duration // 60**2)
-    duration_min = int((duration % 60**2) // 60)
-    duration_str = f"{duration_hr} hours {duration_min} min"
-    write_history(log_key, file_path, value=duration_str)
-
-    # Write the process analytics
-    if analytics is not None:
-        write_history(
-            f"process details ({step_description})", file_path, value=analytics
-        )
+    patient_path = os.path.join(
+        ssmixroot,
+        patient_id[0:3],
+        patient_id[3:6],
+        patient_id,
+    )
+    return patient_path
