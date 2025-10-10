@@ -8,8 +8,9 @@ import json
 import hashlib
 from typing import Callable, Iterator
 from datetime import datetime
-import shutil
-import psutil
+import psycopg
+from psycopg import sql
+import pandas as pd
 import numpy as np
 
 
@@ -170,3 +171,48 @@ def patient_id_to_path(patient_id: str, ssmixroot: str) -> str:
         patient_id,
     )
     return patient_path
+
+
+def upsert_df(df: pd.DataFrame, table: str, pk_cols: list[str], dsn:str) -> int:
+    """Upserts a pandas DataFrame into a PostgreSQL table."""
+    if df.empty:
+        return 0
+    if not pk_cols:
+        raise ValueError("pk_cols must be non-empty")
+
+    cols = list(df.columns)
+    rows = [tuple(None if pd.isna(x) else x for x in r)
+            for r in df.itertuples(index=False, name=None)]
+
+    # Safe identifiers
+    if "." in table:
+        schema, tbl = table.split(".", 1)
+        tbl_ident = sql.SQL("{}.{}").format(sql.Identifier(schema), sql.Identifier(tbl))
+    else:
+        tbl_ident = sql.Identifier(table)
+
+    col_list = sql.SQL(", ").join(sql.Identifier(c) for c in cols)
+    pk_list  = sql.SQL(", ").join(sql.Identifier(c) for c in pk_cols)
+    non_pk   = [c for c in cols if c not in pk_cols]
+
+    if non_pk:
+        set_pairs = sql.SQL(", ").join(
+            sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(c), sql.Identifier(c))
+            for c in non_pk
+        )
+        on_conflict = sql.SQL("ON CONFLICT ({}) DO UPDATE SET {}").format(pk_list, set_pairs)
+    else:
+        on_conflict = sql.SQL("ON CONFLICT ({}) DO NOTHING").format(pk_list)
+
+    # Build placeholder string for VALUES
+    placeholders = sql.SQL(", ").join(sql.Placeholder() * len(cols))
+    insert_stmt = sql.SQL("INSERT INTO {} ({}) VALUES ({}) {}").format(
+        tbl_ident, col_list, placeholders, on_conflict
+    )
+
+    # Transactional upsert
+    with psycopg.connect(dsn) as conn:
+        with conn.cursor() as cur:
+            cur.executemany(insert_stmt, rows)
+
+    return len(rows)

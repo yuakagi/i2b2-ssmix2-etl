@@ -1,78 +1,121 @@
-
 import os
-from typing import Generator
-
-def _parse_tree(
-    current_level: int, target_level: int, abs_path: bool, current_path: str
-) -> Generator[str]:
-    """Helper function for 'parse_tree'.
-
-    This function recursively yields all paths in the target level.
-    """
-    if current_level > target_level:
-        return
-
-    with os.scandir(current_path) as it:
-        for entry in it:
-            new_path = os.path.join(current_path, entry.name)
-            if current_level == target_level:
-                yield new_path if abs_path else entry.name
-            else:
-                yield from _parse_tree(
-                    current_level + 1, target_level, abs_path, new_path
-                )
+from i2b2_ssmix_etl.src.core import hash_patient_id, parse_tree, upsert_df
+import psycopg
+from psycopg import sql
+import numpy as np
+import pandas as pd
 
 
-def parse_tree(
-    ssmixroot: str,
-    start_dir: str,
-    target_level: int,
-    abs_path: bool = False,
-) -> Generator[str]:
-    """Yields paths existing in the given directory tree level in an SS-MIX2 storage.
+def upsert_patient_mapping(
+        ssmixroot: str, 
+        project_id: str,
+        patient_ide_source: str,
+        source_system_cd: str, 
+        upload_id: int, 
+        dsn: str,
+        schema: str,
+    ):
+    """Upserts patient mapping data from SS-MIX2 storage into the patient_mapping table in PostgreSQL.
 
-    The tree levels:
-    1: 1st to 3rd characters of patient IDs.
-    2: 4th to 6th characters of patient IDs.
-    3: Full patient IDs. (If you want to extract patient IDs, this is the level.)
-    4: Date folders or "-" folders. (Date folders store time-variable data, whereas "-" folders store static data.)
-    5: Data type folders.
-    6: Data files.
+    Workflow:
+        1. Scan the SS-MIX2 storage directory tree to find patient directories 
+        2. For each patient ID, hash it to create patient_ide
+        3. Check existing patient_mapping entries in the database to avoid duplicates
+        4. Assign new patient_num values for new patients
+        5. Upsert the data into the patient_mapping table
 
     Args:
         ssmixroot (str): Root directory of the SS-MIX2 storage. Must be an absolute path.
-        start_dir (str): Directory to start parsing the directory tree from.
-            This path must be an absolute path.
-        target_level(int, from 1 to 6): Level of interest.
+        project_id (str): Project ID for the i2b2 project.
+        patient_ide_source (str): Source system code for the patient ID (e.g., hospital code).
+        source_system_cd (str): Source system code for the data (e.g., hospital code).
+        upload_id (int): Upload ID for the data load session.
+        dsn (str): Data Source Name for connecting to PostgreSQL.
+        schema (str): Schema name in the PostgreSQL database where the patient_mapping table resides.
 
-        abs_path (bool): If true, this function returns absolute paths. If false, it returns only the base names.
-    Yields:
-            str : Path in the target level.
     """
-    if not 1 <= target_level <= 6:
-        raise ValueError("target_level must be an integer between 1 and 6.")
-    # Ensure paths are absolute
-    start_dir = os.path.abspath(start_dir)
-    # Determine the current level
-    start_level = start_dir.count("/") - ssmixroot.count("/")
+    # NOTE: ⚠️ You should run this for a single process run. Otherwise, there may be conflicts.
+    # NOTE: PKs are patient_ide and patient_ide_source 
+    # TODO: Current implementation does not map different IDs from different sites to the same patient.
+    #       This should be improved in the future.
+    # Patient_mappingは本来的には複数の施設の患者を一意のIDに紐づけるためのテーブルであるが、
+    # 実際のID -> patient_numにマッピングするにあたり、何らかそれを保持する必要がある。
+    # そのため、patient_mappingテーブルをその目的で使っている。
+    # ただし、現状ではSS-MIX2の患者IDは施設ごとに異なるため、同じ患者が異なる施設で異なるIDを持つ場合に
+    # それらを同じpatient_numにマッピングすることができない。
+    # これは将来的に改善する必要がある。
 
-    return _parse_tree(start_level + 1, target_level, abs_path, start_dir)
+    # Load all existing patient mappings from the database
+    existing_mappings = pd.DataFrame()
+    with psycopg.connect(dsn) as conn:
+        q = sql.SQL("SELECT * FROM {}.patient_mapping WHERE patient_ide_source=%s AND project_id=%s")\
+            .format(sql.Identifier(schema))
+        existing_mappings = pd.read_sql(q.as_string(conn), conn, params=(patient_ide_source, project_id))
+    # Collect new patient mapping data
+    patient_mapping_data = []
+    for patient_path in parse_tree(ssmixroot=ssmixroot, start_dir=ssmixroot, target_level=3, abs_path=True):
+        # Get Patient ID from path
+        patient_id = os.path.basename(patient_path)
+        # IDのハッシュ化 (PATIENT_IDE)
+        patient_ide = hash_patient_id(patient_id)
+        # Patient mapping のためのオブジェクトを作成
+        patient_mapping_row = {
+            "patient_ide": patient_ide,
+            "patient_ide_source": patient_ide_source,
+            "patient_num": np.nan,  # Will be filled later
+            "patient_ide_status": "A",
+            "project_id": project_id,
+            "update_date": "",
+            "download_date": "",
+            "import_date": "",
+            "sourcesystem_cd": source_system_cd,
+            "upload_id": upload_id, # int
+        }
+        patient_mapping_data.append(patient_mapping_row)
+    new_mappings = pd.DataFrame(patient_mapping_data)
 
+    # Add missing patient_num from existing mappings
+    if not existing_mappings.empty:
+        merged = pd.merge(
+            new_mappings,
+            existing_mappings[['patient_ide', 'patient_ide_source', 'project_id', 'patient_num']],
+            on=['patient_ide', 'patient_ide_source', 'project_id'],
+            how='left',
+            suffixes=('', '_existing')
+        )
+        merged['patient_num'] = merged['patient_num'].combine_first(merged['patient_num_existing'])
+        new_mappings = merged.drop(columns=['patient_num_existing'])
+    # Find available patient_num from `patient_dimension` table (not patient_mapping table)
+    # NOTE: patient_num should be globally unique in the entire i2b2 database, not just in the patient_mapping table.
+    # Therefore, it is safer to find the max patient_num from the patient_dimension table.
+    with psycopg.connect(dsn) as conn:
+        q = sql.SQL("SELECT MAX(patient_num) AS max_patient_num FROM {}.patient_dimension")\
+            .format(sql.Identifier(schema))
+        result = conn.execute(q).fetchone()
+        max_patient_num = result[0] if result and result[0] is not None else -1
+    # Ensure new patient_num starts from max of both tables
+    if existing_mappings['patient_num'].max() is not None:
+        if existing_mappings['patient_num'].max() > max_patient_num:
+            raise ValueError("Inconsistent patient_num between patient_mapping and patient_dimension tables.")
+    # Assign new patient_num to those without one
+    needs_id = new_mappings['patient_num'].isna()
+    n_missing = int(needs_id.sum())
+    if n_missing:
+        start = max_patient_num + 1
+        new_ids = pd.RangeIndex(start, start + n_missing)  # contiguous ints
+        new_mappings.loc[needs_id, 'patient_num'] = new_ids
+    new_mappings['patient_num'] = new_mappings['patient_num'].astype(int) # Should not have nan
+    # Fill date fields with current timestamp
+    now = pd.Timestamp.now().to_pydatetime().replace(tzinfo=None)
+    for c in ['update_date', 'download_date', 'import_date']:
+        new_mappings[c] = now
 
-def patient_id_to_path(patient_id: str, ssmixroot:str) -> str:
-    """Converts a patient ID into the path to the patient's directory in an SS-MIX2 storage.
+    # Upsert into the database
+    upsert_df(new_mappings, 
+              f"{schema}.patient_mapping", 
+              # PK columns (They must have constraint in the DB)
+              ['patient_ide', 'patient_ide_source', 'project_id'], 
+              dsn)
     
-    Args:
-        patient_id (str): Patient ID. Must be a string of 6 or more alphanumeric characters.
-        ssmixroot (str): Root directory of the SS-MIX2 storage. Must be an absolute path.
-
-    Returns:    
-        str: Path to the patient's directory.
-    """
-    patient_path = os.path.join(
-        ssmixroot,
-        patient_id[0:3],
-        patient_id[3:6],
-        patient_id,
-    )
-    return patient_path
+    print(f"Upserted {len(new_mappings)} records into {schema}.patient_mapping")
+    
